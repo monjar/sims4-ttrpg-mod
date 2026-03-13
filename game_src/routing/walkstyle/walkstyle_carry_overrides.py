@@ -1,0 +1,21 @@
+# uncompyle6 version 3.9.3
+# Python bytecode version base 3.7.0 (3394)
+# Decompiled from: Python 3.7.9 (tags/v3.7.9:13c94747c7, Aug 17 2020, 18:58:18) [MSC v.1900 64 bit (AMD64)]
+# Embedded file name: T:\InGame\Gameplay\Scripts\Server\routing\walkstyle\walkstyle_carry_overrides.py
+# Compiled at: 2024-09-27 01:59:05
+# Size of source mod 2**32: 2057 bytes
+from event_testing.tests import TunableTestSet
+from routing.walkstyle.walkstyle_tuning import TunableWalkstyle
+from sims4.tuning.tunable import AutoFactoryInit, HasTunableSingletonFactory, TunableMapping, TunableList, TunableTuple
+import sims4.math
+logger = sims4.log.Logger("WalkstyleOverrides")
+
+class WalkstyleCarryOverrides(HasTunableSingletonFactory, AutoFactoryInit):
+    CARRY_COMPATIBLE_WALKSTYLE_OVERRIDE_MAP = TunableMapping(description="\n        Provides an override to a given walkstyle if this Sim is carrying\n        another Sim. (ie. horse riding with a carried sim).\n        ",
+      key_type=TunableWalkstyle(description="\n            The walkstyle to override when carrying a Sim.\n            ",
+      pack_safe=True),
+      value_type=TunableList(description="\n            A list of tested walkstyles which can be used\n            to override the walkstyle from an incoming\n            walkstyle request. The first passing walkstyle\n            will be selected.\n\n            If no tests pass, the walkstyle from the\n            request will be used.\n            ",
+      tunable=TunableTuple(description="\n                A tuple containing a walkstyle and the tests\n                they need to pass to be selected.\n                ",
+      walkstyle=TunableWalkstyle(description="\n                    A walkstyle that can be used as an override\n                    if its tests pass.\n                    ",
+      pack_safe=True),
+      tests=TunableTestSet(description="\n                    The tests used to determine if this walkstyle\n                    should be selected as an override.\n                    "))))
