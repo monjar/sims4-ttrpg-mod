@@ -6,6 +6,8 @@ from .enums import SessionTone, TONE_NAMES, OUTCOME_NAMES, MOODLET_NAMES, MOODLE
 from .outcomes import calculate_outcome, get_moodlets_for_outcome
 from .campaign import add_progress, get_progress
 from .notifications import show_notification, show_session_results
+from .buffs import apply_moodlet
+from .debug_log import log, log_exc
 
 
 def get_household_sims_on_lot():
@@ -81,6 +83,18 @@ def run_session(initiating_sim_info, tone):
             moodlet_name = MOODLET_NAMES.get(m, '???')
             mood = MOODLET_MOODS.get(m, '???')
             moodlet_strs.append('{} ({})'.format(moodlet_name, mood))
+
+            # Apply real game buff
+            try:
+                applied = apply_moodlet(sim_info, m)
+                if applied:
+                    log('Buff applied: {} → {}'.format(name, moodlet_name))
+                else:
+                    log('Buff not applied (fallback to notification): {} → {}'.format(
+                        name, moodlet_name))
+            except Exception:
+                log_exc('apply_moodlet for {} {}'.format(name, moodlet_name))
+
         moodlets_by_name[name] = moodlet_strs
 
         # Update campaign progress

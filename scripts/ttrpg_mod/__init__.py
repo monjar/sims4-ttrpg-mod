@@ -6,6 +6,7 @@ from . import campaign
 from . import tone
 from . import outcomes
 from . import notifications
+from . import buffs            # real buff/moodlet system
 from . import session
 from . import interactions     # interaction classes + injection logic (no hooks at load)
 from . import commands

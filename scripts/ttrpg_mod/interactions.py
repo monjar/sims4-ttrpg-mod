@@ -93,83 +93,204 @@ def _get_interaction_classes():
     try:
         from event_testing.results import TestResult
         from interactions.base.super_interaction import SuperInteraction
+        from interactions.constraints import Circle
+        from interactions.context import InteractionContext, QueueInsertStrategy
+        from interactions.priority import Priority
+        from sims4.collections import frozendict
         from sims4.localization import LocalizationHelperTuning
-        from sims4.utils import classproperty
+        from sims4.utils import flexmethod
+        import alarms
+        import clock
+        import element_utils
 
-        class PlayTTRPGHeroic(SuperInteraction):
+        SESSION_DURATION_HOURS = 2
+
+        class _JoinTTRPGAtTable(SuperInteraction):
+            """Pushed onto other sims to make them walk to the table and idle."""
             INSTANCE_SUBCLASSES_ONLY = False
-            guid64 = 0x747270674865726F  # ttrpgHero
+            guid64 = 0x74747270674A6F69  # ttrpgJoi
+            _constraints = frozendict()
 
-            @classproperty
-            def immediate(cls):
+            @flexmethod
+            def _constraint_gen(cls, inst, sim, target, **kwargs):
+                t = target if target is not None else (inst.target if inst is not None else None)
+                if t is not None and hasattr(t, 'position') and hasattr(t, 'routing_surface'):
+                    yield Circle(t.position, 2.0, t.routing_surface)
+
+            @classmethod
+            def _test(cls, target, context, **kwargs):
+                return TestResult.TRUE
+
+            @classmethod
+            def get_name(cls, *args, **kwargs):
+                return LocalizationHelperTuning.get_raw_text('Join TTRPG Session')
+
+            def _run_interaction_gen(self, timeline):
+                # Just idle at the table until cancelled by the lead interaction
+                self._ttrpg_sleep = element_utils.soft_sleep_forever()
+                yield from element_utils.run_child(timeline, self._ttrpg_sleep)
                 return True
+
+        class _PlayTTRPGBase(SuperInteraction):
+            """Base class for all TTRPG session interactions.
+
+            Sim routes to the dining table (Circle constraint), idles
+            for SESSION_DURATION_HOURS, then the session resolves.
+            Other household sims are pushed to join at the table.
+            """
+            INSTANCE_SUBCLASSES_ONLY = False
+            TTRPG_TONE = None
+            _constraints = frozendict()
+
+            @flexmethod
+            def _constraint_gen(cls, inst, sim, target, **kwargs):
+                t = target if target is not None else (inst.target if inst is not None else None)
+                if t is not None and hasattr(t, 'position') and hasattr(t, 'routing_surface'):
+                    yield Circle(t.position, 2.0, t.routing_surface)
+
+            @classmethod
+            def _test(cls, target, context, **kwargs):
+                if _target_is_dining_table(target):
+                    return TestResult.TRUE
+                return TestResult(False, 'Not a dining table')
+
+            def _push_other_sims(self):
+                """Push all other household sims on the lot to come to the table."""
+                try:
+                    from .session import get_household_sims_on_lot
+                    participants = get_household_sims_on_lot()
+                    target = self.target
+                    for sim_info in participants:
+                        if sim_info is self.sim.sim_info:
+                            continue
+                        sim = sim_info.get_sim_instance()
+                        if sim is None:
+                            continue
+                        context = InteractionContext(
+                            sim,
+                            InteractionContext.SOURCE_SCRIPT,
+                            Priority.High,
+                            insert_strategy=QueueInsertStrategy.NEXT
+                        )
+                        result = sim.push_super_affordance(
+                            _JoinTTRPGAtTable, target, context
+                        )
+                        if result:
+                            # Track so we can cancel them later
+                            self._ttrpg_join_interactions.append(result.interaction)
+                            log('Pushed join on {}'.format(sim_info.first_name))
+                        else:
+                            log('Failed to push join on {}'.format(sim_info.first_name))
+                except Exception:
+                    log_exc('_push_other_sims')
+
+            def _run_interaction_gen(self, timeline):
+                try:
+                    from .notifications import show_notification
+                    from .session import get_household_sims_on_lot, get_sim_name
+
+                    tone = self.TTRPG_TONE
+                    sim_info = self.sim.sim_info
+                    participants = get_household_sims_on_lot()
+
+                    if len(participants) < 2:
+                        show_notification(
+                            'Not Enough Players',
+                            'You need at least 2 Sims on the lot to play!'
+                        )
+                        return True
+
+                    self._ttrpg_join_interactions = []
+                    self._push_other_sims()
+
+                    player_names = ', '.join(get_sim_name(s) for s in participants)
+                    from .enums import TONE_NAMES
+                    show_notification(
+                        'TTRPG Session Starting!',
+                        'Tone: {}\\nPlayers: {}\\n\\nThe session will last a couple of hours...'.format(
+                            TONE_NAMES.get(tone, '???'), player_names
+                        )
+                    )
+                    log('Session started: tone={}, participants={}'.format(
+                        tone.name, len(participants)))
+
+                    # Create sleep element and store it so the alarm can wake us
+                    self._ttrpg_sleep = element_utils.soft_sleep_forever()
+
+                    # Schedule session completion
+                    self._ttrpg_alarm = alarms.add_alarm(
+                        self, clock.interval_in_sim_hours(SESSION_DURATION_HOURS),
+                        lambda _: self._finish_ttrpg_session()
+                    )
+                    log('Alarm set for {} sim-hours'.format(SESSION_DURATION_HOURS))
+
+                    # Keep the sim busy until alarm wakes us via trigger_soft_stop
+                    yield from element_utils.run_child(timeline, self._ttrpg_sleep)
+                except Exception:
+                    log_exc('{}._run_interaction_gen'.format(type(self).__name__))
+                return True
+
+            def _finish_ttrpg_session(self):
+                """Called by the alarm when session time is up."""
+                try:
+                    tone = self.TTRPG_TONE
+                    sim_info = self.sim.sim_info
+                    session_module.run_session(sim_info, tone)
+                    log('Session completed: tone={}'.format(tone.name))
+                except Exception:
+                    log_exc('_finish_ttrpg_session')
+                # Cancel the join interactions on other sims
+                try:
+                    from interactions.interaction_finisher import FinishingType
+                    for join_si in getattr(self, '_ttrpg_join_interactions', []):
+                        try:
+                            join_si.cancel(FinishingType.NATURAL, 'TTRPG session ended')
+                        except Exception:
+                            pass
+                except Exception:
+                    log_exc('_finish cancel joins')
+                # Wake up the sleep element so this interaction can finish
+                try:
+                    sleep = getattr(self, '_ttrpg_sleep', None)
+                    if sleep is not None:
+                        sleep.trigger_soft_stop()
+                except Exception:
+                    log_exc('_finish_ttrpg_session trigger_soft_stop')
+
+            def on_removed_from_queue(self):
+                """Clean up alarm if interaction is cancelled early."""
+                try:
+                    alarm = getattr(self, '_ttrpg_alarm', None)
+                    if alarm is not None:
+                        alarms.cancel_alarm(alarm)
+                        self._ttrpg_alarm = None
+                except Exception:
+                    log_exc('on_removed_from_queue alarm cleanup')
+                return super().on_removed_from_queue()
+
+        class PlayTTRPGHeroic(_PlayTTRPGBase):
+            guid64 = 0x747270674865726F  # ttrpgHero
+            TTRPG_TONE = SessionTone.HEROIC
 
             @classmethod
             def get_name(cls, *args, **kwargs):
                 return LocalizationHelperTuning.get_raw_text('Play TTRPG - Heroic')
 
-            @classmethod
-            def _test(cls, target, context, **kwargs):
-                if _target_is_dining_table(target):
-                    return TestResult.TRUE
-                return TestResult(False, 'Not a dining table')
-
-            def _run_interaction_gen(self, timeline):
-                try:
-                    session_module.run_session(self.sim.sim_info, SessionTone.HEROIC)
-                except Exception:
-                    log_exc('PlayTTRPGHeroic._run_interaction_gen')
-                return True
-
-        class PlayTTRPGChaotic(SuperInteraction):
-            INSTANCE_SUBCLASSES_ONLY = False
+        class PlayTTRPGChaotic(_PlayTTRPGBase):
             guid64 = 0x7472706743686F73  # ttrpgChos
-
-            @classproperty
-            def immediate(cls):
-                return True
+            TTRPG_TONE = SessionTone.CHAOTIC
 
             @classmethod
             def get_name(cls, *args, **kwargs):
                 return LocalizationHelperTuning.get_raw_text('Play TTRPG - Chaotic')
 
-            @classmethod
-            def _test(cls, target, context, **kwargs):
-                if _target_is_dining_table(target):
-                    return TestResult.TRUE
-                return TestResult(False, 'Not a dining table')
-
-            def _run_interaction_gen(self, timeline):
-                try:
-                    session_module.run_session(self.sim.sim_info, SessionTone.CHAOTIC)
-                except Exception:
-                    log_exc('PlayTTRPGChaotic._run_interaction_gen')
-                return True
-
-        class PlayTTRPGHorror(SuperInteraction):
-            INSTANCE_SUBCLASSES_ONLY = False
-            guid64 = 0x747472706748726F72  # ttrpgHror
-
-            @classproperty
-            def immediate(cls):
-                return True
+        class PlayTTRPGHorror(_PlayTTRPGBase):
+            guid64 = 0x7474727067487272  # ttrpgHrr
+            TTRPG_TONE = SessionTone.HORROR
 
             @classmethod
             def get_name(cls, *args, **kwargs):
                 return LocalizationHelperTuning.get_raw_text('Play TTRPG - Horror')
-
-            @classmethod
-            def _test(cls, target, context, **kwargs):
-                if _target_is_dining_table(target):
-                    return TestResult.TRUE
-                return TestResult(False, 'Not a dining table')
-
-            def _run_interaction_gen(self, timeline):
-                try:
-                    session_module.run_session(self.sim.sim_info, SessionTone.HORROR)
-                except Exception:
-                    log_exc('PlayTTRPGHorror._run_interaction_gen')
-                return True
 
         _interaction_classes = (PlayTTRPGHeroic, PlayTTRPGChaotic, PlayTTRPGHorror)
         log('Interaction classes created successfully')
